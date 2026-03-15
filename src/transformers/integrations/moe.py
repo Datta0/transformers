@@ -71,6 +71,7 @@ def _batched_linear(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     is_transposed: bool = False,
+    weight_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Batched linear layer supporting optional bias and transposed weights.
 
@@ -87,6 +88,12 @@ def _batched_linear(
     Returns:
         `torch.Tensor`: Output tensor of shape (batch_size, output_dim).
     """
+    if weight_scale is not None and _is_fp8_dtype(weight.dtype):
+        if is_transposed:
+            weight = _dequantize_fp8_weight(weight, weight_scale.squeeze(-1), input.dtype)
+        else:
+            weight = (weight.float() * weight_scale.to(dtype=torch.float32)).to(input.dtype)
+
     if is_transposed:
         # (batch_size, 1, input_dim) @ (batch_size, input_dim, output_dim) -> (batch_size, 1, output_dim) -> (batch_size, output_dim)
         out = torch.bmm(input.unsqueeze(1), weight).squeeze(1)
@@ -129,13 +136,23 @@ def batched_mm_experts_forward(
     if self.has_gate:
         selected_weights = self.gate_up_proj[expert_ids]
         selected_biases = self.gate_up_proj_bias[expert_ids] if self.has_bias else None
+        selected_scales = getattr(self, "gate_up_proj_scale", None)
+        if selected_scales is not None:
+            selected_scales = selected_scales[expert_ids]
     else:
         selected_weights = self.up_proj[expert_ids]
         selected_biases = self.up_proj_bias[expert_ids] if self.has_bias else None
+        selected_scales = getattr(self, "up_proj_scale", None)
+        if selected_scales is not None:
+            selected_scales = selected_scales[expert_ids]
 
     # --- Up projection per expert (batched) ---
     proj_out = _batched_linear(
-        selected_hidden_states, selected_weights, bias=selected_biases, is_transposed=self.is_transposed
+        selected_hidden_states,
+        selected_weights,
+        bias=selected_biases,
+        is_transposed=self.is_transposed,
+        weight_scale=selected_scales,
     )  # (S, 2 * intermediate_dim) or  (S, intermediate_dim) depending on whether we have gating
 
     # Apply gating or activation
@@ -149,10 +166,17 @@ def batched_mm_experts_forward(
     # Select down projection weights and biases for selected samples
     selected_weights = self.down_proj[expert_ids]
     selected_biases = self.down_proj_bias[expert_ids] if self.has_bias else None
+    selected_scales = getattr(self, "down_proj_scale", None)
+    if selected_scales is not None:
+        selected_scales = selected_scales[expert_ids]
 
     # --- Down projection per expert (batched) ---
     proj_out = _batched_linear(
-        proj_out, selected_weights, bias=selected_biases, is_transposed=self.is_transposed
+        proj_out,
+        selected_weights,
+        bias=selected_biases,
+        is_transposed=self.is_transposed,
+        weight_scale=selected_scales,
     )  # (S, hidden_dim)
 
     # Apply routing weights and zero out invalid expert contributions
@@ -268,10 +292,64 @@ def _can_use_grouped_mm(input: torch.Tensor, weight: torch.Tensor, offs: torch.T
     return hasattr(torch.nn.functional, "grouped_mm") or hasattr(torch, "_grouped_mm")
 
 
+def _is_fp8_dtype(dtype: torch.dtype) -> bool:
+    fp8_dtypes = {torch.float8_e4m3fn, torch.float8_e5m2}
+    if hasattr(torch, "float8_e4m3fnuz"):
+        fp8_dtypes.add(torch.float8_e4m3fnuz)
+    if hasattr(torch, "float8_e5m2fnuz"):
+        fp8_dtypes.add(torch.float8_e5m2fnuz)
+    return dtype in fp8_dtypes
+
+
+def _quantize_fp8_per_row(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
+    fp8_max = torch.finfo(fp8_dtype).max
+
+    input_fp32 = input.float()
+    row_max = torch.amax(input_fp32.abs(), dim=-1)
+    scale = torch.clamp(row_max / fp8_max, min=torch.finfo(torch.float32).tiny)
+    quantized_fp32 = (input_fp32 / scale.unsqueeze(-1)).clamp(min=-fp8_max, max=fp8_max)
+    quantized_fp32 = quantized_fp32.masked_fill(row_max.unsqueeze(-1) == 0, 0)
+    quantized = quantized_fp32.to(fp8_dtype)
+    return quantized.contiguous(), scale.contiguous()
+
+
+def _scaled_grouped_mm(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    qinput, input_scale = _quantize_fp8_per_row(input)
+    return torch._scaled_grouped_mm(
+        qinput,
+        weight,
+        input_scale,
+        weight_scale.to(dtype=torch.float32),
+        offs=offs,
+        out_dtype=out_dtype,
+    )
+
+
+def _can_use_scaled_grouped_mm(input: torch.Tensor, weight: torch.Tensor) -> bool:
+    return False
+
+
+def _dequantize_fp8_weight(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return (weight.float() * weight_scale.to(dtype=torch.float32).unsqueeze(-2)).to(out_dtype)
+
+
 def _grouped_mm(
     input: torch.Tensor,
     weight: torch.Tensor,
     offs: torch.Tensor,
+    weight_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Grouped matrix multiplication dispatcher that uses torch.nn.functional.grouped_mm if available, else falls back to torch._grouped_mm.
 
@@ -285,6 +363,11 @@ def _grouped_mm(
     Returns:
         `torch.Tensor`: Output tensor of shape (S, output_dim).
     """
+
+    if weight_scale is not None and _is_fp8_dtype(weight.dtype) and _can_use_scaled_grouped_mm(input, weight):
+        return _scaled_grouped_mm(input, weight, offs, weight_scale, out_dtype=input.dtype)
+    elif weight_scale is not None and _is_fp8_dtype(weight.dtype):
+        weight = _dequantize_fp8_weight(weight, weight_scale, input.dtype)
 
     if _can_use_grouped_mm(input, weight, offs):
         # torch.nn.functional.grouped_mm and torch._grouped_mm are not autocast-enabled,
@@ -305,6 +388,7 @@ def _grouped_linear(
     offs: torch.Tensor,
     bias: torch.Tensor | None = None,
     is_transposed: bool = False,
+    weight_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Grouped linear layer supporting optional bias and transposed weights.
 
@@ -325,10 +409,12 @@ def _grouped_linear(
     """
     if is_transposed:
         # (S, input_dim) @ grouped (num_experts, input_dim, output_dim) -> (S, output_dim)
-        out = _grouped_mm(input, weight, offs=offs)
+        out = _grouped_mm(input, weight, offs=offs, weight_scale=weight_scale)
     else:
         # (S, input_dim) @ grouped (num_experts, output_dim, input_dim).T -> (S, output_dim)
-        out = _grouped_mm(input, weight.transpose(-2, -1), offs=offs)
+        if weight_scale is not None:
+            weight_scale = weight_scale.squeeze(-1)
+        out = _grouped_mm(input, weight.transpose(-2, -1), offs=offs, weight_scale=weight_scale)
 
     if bias is not None:
         # We should be able to pass bias to the grouped_mm call, but it's not yet supported.
@@ -381,13 +467,20 @@ def grouped_mm_experts_forward(
     if self.has_gate:
         selected_weights = self.gate_up_proj
         selected_biases = self.gate_up_proj_bias[expert_ids_g] if self.has_bias else None
+        selected_scales = getattr(self, "gate_up_proj_scale", None)
     else:
         selected_weights = self.up_proj
         selected_biases = self.up_proj_bias[expert_ids_g] if self.has_bias else None
+        selected_scales = getattr(self, "up_proj_scale", None)
 
     # --- Up projection per expert (grouped) ---
     proj_out = _grouped_linear(
-        selected_hidden_states_g, selected_weights, offsets, bias=selected_biases, is_transposed=self.is_transposed
+        selected_hidden_states_g,
+        selected_weights,
+        offsets,
+        bias=selected_biases,
+        is_transposed=self.is_transposed,
+        weight_scale=selected_scales,
     )  # (S, 2 * intermediate_dim) or  (S, intermediate_dim) depending on whether we have gating
 
     # Apply gating or activation
@@ -401,10 +494,16 @@ def grouped_mm_experts_forward(
     # Select down projection weights and biases
     selected_weights = self.down_proj
     selected_biases = self.down_proj_bias[expert_ids_g] if self.has_bias else None
+    selected_scales = getattr(self, "down_proj_scale", None)
 
     # --- Down projection per expert (grouped) ---
     proj_out = _grouped_linear(
-        proj_out, selected_weights, offsets, bias=selected_biases, is_transposed=self.is_transposed
+        proj_out,
+        selected_weights,
+        offsets,
+        bias=selected_biases,
+        is_transposed=self.is_transposed,
+        weight_scale=selected_scales,
     )  # (S, hidden_dim)
 
     # Apply routing weights

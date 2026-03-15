@@ -336,7 +336,11 @@ class Glm4MoeNaiveMoe(nn.Module):
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
+        self.register_buffer(
+            "gate_up_proj_scale", torch.ones(self.num_experts, 2 * self.intermediate_dim, 1), persistent=True
+        )
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.register_buffer("down_proj_scale", torch.ones(self.num_experts, self.hidden_dim, 1), persistent=True)
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(
@@ -487,6 +491,7 @@ class Glm4MoePreTrainedModel(PreTrainedModel):
         "attentions": Glm4MoeAttention,
     }
     _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    _keys_to_ignore_on_load_missing = [r".*gate_up_proj_scale", r".*down_proj_scale"]
     _keys_to_ignore_on_load_unexpected = [r"model\.layers\.92.*", r"model\.layers\.46.*"]
 
     @torch.no_grad()
@@ -498,6 +503,8 @@ class Glm4MoePreTrainedModel(PreTrainedModel):
         elif isinstance(module, Glm4MoeNaiveMoe):
             init.normal_(module.gate_up_proj, mean=0.0, std=self.config.initializer_range)
             init.normal_(module.down_proj, mean=0.0, std=self.config.initializer_range)
+            init.ones_(module.gate_up_proj_scale)
+            init.ones_(module.down_proj_scale)
 
 
 @auto_docstring
