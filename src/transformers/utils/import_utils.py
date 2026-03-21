@@ -972,6 +972,11 @@ def is_flash_attn_greater_or_equal(library_version: str) -> bool:
 
 
 @lru_cache
+def is_flash_attn_greater_or_equal_2_10() -> bool:
+    return is_flash_attn_greater_or_equal("2.10.0")
+
+
+@lru_cache
 def is_huggingface_hub_greater_or_equal(library_version: str, accept_dev: bool = False) -> bool:
     is_available, hub_version = _is_package_available("huggingface_hub", return_version=True)
     if not is_available:

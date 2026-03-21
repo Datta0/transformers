@@ -729,6 +729,11 @@ class NemotronHModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         )
         self.assertEqual(config2.num_hidden_layers, 8)
 
+        # Legacy 4B pattern uses "-" for MLP blocks
+        config3 = NemotronHConfig(vocab_size=100, hidden_size=32, hybrid_override_pattern="M-M*")
+        self.assertEqual(config3.layers_block_type, ["mamba", "mlp", "mamba", "attention"])
+        self.assertEqual(config3.hybrid_override_pattern, "M-M*")
+
     def test_num_hidden_layers_deprecated(self):
         """Test that num_hidden_layers is now derived from layers_block_type length"""
         # Test that num_hidden_layers is derived from layers_block_type
@@ -810,15 +815,100 @@ class NemotronHModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         layers_list = NemotronHConfig._pattern_to_list(pattern)
         self.assertEqual(layers_list, ["mamba", "attention", "moe", "mamba", "moe", "attention"])
 
+        pattern_with_mlp = "M-M*"
+        layers_list_with_mlp = NemotronHConfig._pattern_to_list(pattern_with_mlp)
+        self.assertEqual(layers_list_with_mlp, ["mamba", "mlp", "mamba", "attention"])
+
         # Test _list_to_pattern
         layers_list = ["mamba", "moe", "attention", "moe"]
         pattern = NemotronHConfig._list_to_pattern(layers_list)
         self.assertEqual(pattern, "ME*E")
 
+        layers_list_with_mlp = ["mamba", "mlp", "mamba", "attention"]
+        pattern_with_mlp = NemotronHConfig._list_to_pattern(layers_list_with_mlp)
+        self.assertEqual(pattern_with_mlp, "M-M*")
+
         # Test roundtrip
         original_pattern = "ME*ME*E"
         roundtrip_pattern = NemotronHConfig._list_to_pattern(NemotronHConfig._pattern_to_list(original_pattern))
         self.assertEqual(original_pattern, roundtrip_pattern)
+
+        original_pattern_with_mlp = "M-M*M"
+        roundtrip_pattern_with_mlp = NemotronHConfig._list_to_pattern(
+            NemotronHConfig._pattern_to_list(original_pattern_with_mlp)
+        )
+        self.assertEqual(original_pattern_with_mlp, roundtrip_pattern_with_mlp)
+
+    def test_reload_preserves_mamba_checkpoint_tensors(self):
+        config = NemotronHConfig(
+            vocab_size=128,
+            hidden_size=32,
+            layers_block_type=["mamba", "mlp", "attention", "mamba"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            intermediate_size=48,
+            max_position_embeddings=64,
+            use_mamba_kernels=False,
+            ssm_state_size=16,
+            mamba_num_heads=8,
+            mamba_head_dim=4,
+            n_groups=2,
+            conv_kernel=4,
+            initializer_range=0.02,
+        )
+
+        model = NemotronHForCausalLM(config)
+        sentinel_dt_bias = torch.linspace(-0.5, 0.5, config.mamba_num_heads, dtype=model.dtype)
+        sentinel_out_proj = torch.arange(
+            model.model.layers[0].mixer.out_proj.weight.numel(),
+            dtype=torch.float32,
+        ).view_as(model.model.layers[0].mixer.out_proj.weight)
+        sentinel_out_proj = sentinel_out_proj.to(model.model.layers[0].mixer.out_proj.weight.dtype)
+
+        with torch.no_grad():
+            model.model.layers[0].mixer.dt_bias.copy_(sentinel_dt_bias)
+            model.model.layers[0].mixer.out_proj.weight.copy_(sentinel_out_proj)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model.save_pretrained(tmpdir)
+            reloaded = NemotronHForCausalLM.from_pretrained(tmpdir)
+
+        self.assertTrue(torch.equal(reloaded.model.layers[0].mixer.dt_bias.cpu(), sentinel_dt_bias.cpu()))
+        self.assertTrue(
+            torch.equal(
+                reloaded.model.layers[0].mixer.out_proj.weight.cpu(),
+                sentinel_out_proj.cpu(),
+            )
+        )
+
+    def test_generate_with_mlp_blocks(self):
+        config = NemotronHConfig(
+            vocab_size=128,
+            hidden_size=32,
+            layers_block_type=["mamba", "mlp", "attention", "mamba"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            intermediate_size=48,
+            max_position_embeddings=64,
+            use_mamba_kernels=False,
+            ssm_state_size=16,
+            mamba_num_heads=8,
+            mamba_head_dim=4,
+            n_groups=2,
+            conv_kernel=4,
+            initializer_range=0.02,
+        )
+        model = NemotronHForCausalLM(config).to(torch_device)
+        model.eval()
+        input_ids = ids_tensor([1, 5], config.vocab_size).to(torch_device)
+
+        with torch.no_grad():
+            generated = model.generate(input_ids, max_new_tokens=3, do_sample=False, use_cache=True)
+
+        self.assertEqual(generated.shape[0], 1)
+        self.assertEqual(generated.shape[1], 8)
 
 
 @require_torch
