@@ -11,12 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import importlib.metadata
+import importlib.util
 import os
 import re
+import sys
 from collections.abc import Callable
 from contextlib import contextmanager
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 from packaging import version as pkg_version
 
@@ -289,6 +292,37 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
 
 
+def _register_causal_conv1d_compat_aliases(kernel: ModuleType) -> ModuleType:
+    """
+    Expose the hub-loaded `causal-conv1d` kernel under the plain `causal_conv1d` import path so
+    downstream packages such as `mamba-ssm` can import it without requiring the wheel package.
+    """
+    if getattr(kernel, "__path__", None) is None:
+        return kernel
+
+    if "causal_conv1d" in sys.modules or importlib.util.find_spec("causal_conv1d") is not None:
+        return kernel
+
+    sys.modules["causal_conv1d"] = kernel
+
+    try:
+        interface_module = importlib.import_module("causal_conv1d.causal_conv1d_interface")
+    except ImportError:
+        return kernel
+
+    if getattr(interface_module, "causal_conv1d_cuda", None) is None:
+        try:
+            cpp_functions = importlib.import_module("causal_conv1d.cpp_functions")
+        except ImportError:
+            return kernel
+        fwd = getattr(cpp_functions, "causal_conv1d_fwd_function", None)
+        bwd = getattr(cpp_functions, "causal_conv1d_bwd_function", None)
+        if callable(fwd) and callable(bwd):
+            interface_module.causal_conv1d_cuda = SimpleNamespace(causal_conv1d_fwd=fwd, causal_conv1d_bwd=bwd)
+
+    return kernel
+
+
 def is_kernel(attn_implementation: str | None) -> bool:
     """Check whether `attn_implementation` matches a kernel pattern from the hub."""
     return (
@@ -371,6 +405,8 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
             revision = _HUB_KERNEL_MAPPING[kernel_name].get("revision", None)
             version = _HUB_KERNEL_MAPPING[kernel_name].get("version", None)
             kernel = get_kernel(repo_id, revision=revision, version=version)
+            if kernel_name == "causal-conv1d" and isinstance(kernel, ModuleType):
+                kernel = _register_causal_conv1d_compat_aliases(kernel)
             mapping[kernel_name] = kernel
         except FileNotFoundError:
             mapping[kernel_name] = None

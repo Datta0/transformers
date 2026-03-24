@@ -14,11 +14,14 @@
 
 # Run the test: CUDA_VISIBLE_DEVICES=0 RUN_SLOW=1 pytest -sv tests/kernels/test_kernels.py
 
-
+import importlib
+import importlib.util
 import copy
 import os
+import sys
 import tempfile
 import types
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, KernelConfig
@@ -247,6 +250,38 @@ class TestKernelsEnv(TestCasePlus):
 
 @require_kernels
 class TestKernelUtilities(TestCasePlus):
+    def _load_fake_kernel_package(self, package_name):
+        temp_dir = tempfile.TemporaryDirectory()
+        package_dir = Path(temp_dir.name) / package_name
+        package_dir.mkdir()
+
+        (package_dir / "__init__.py").write_text(
+            "from .causal_conv1d_interface import causal_conv1d_fn\n",
+            encoding="utf-8",
+        )
+        (package_dir / "causal_conv1d_interface.py").write_text(
+            "def causal_conv1d_fn(*args, **kwargs):\n"
+            "    return 'fn'\n",
+            encoding="utf-8",
+        )
+        (package_dir / "cpp_functions.py").write_text(
+            "def causal_conv1d_fwd_function(*args, **kwargs):\n"
+            "    return 'fwd'\n\n"
+            "def causal_conv1d_bwd_function(*args, **kwargs):\n"
+            "    return 'bwd'\n",
+            encoding="utf-8",
+        )
+
+        spec = importlib.util.spec_from_file_location(
+            package_name,
+            package_dir / "__init__.py",
+            submodule_search_locations=[str(package_dir)],
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[package_name] = module
+        spec.loader.exec_module(module)
+        return temp_dir, module
+
     def test_is_kernel_regex(self):
         valid = [
             "org/model",
@@ -340,6 +375,80 @@ class TestKernelUtilities(TestCasePlus):
             else:
                 HUB[name] = original_entry
             _KERNEL_MODULE_MAPPING.pop(name, None)
+
+    def test_lazy_load_kernel_registers_causal_conv1d_compat_aliases(self):
+        package_name = "causal_conv1d_testhash"
+        original_alias = sys.modules.pop("causal_conv1d", None)
+        original_interface = sys.modules.pop("causal_conv1d.causal_conv1d_interface", None)
+        original_cpp_functions = sys.modules.pop("causal_conv1d.cpp_functions", None)
+        created_modules = []
+        temp_dir = None
+
+        try:
+            _KERNEL_MODULE_MAPPING.pop("causal-conv1d", None)
+
+            def fake_get_kernel(repo_id, revision=None, version=None):
+                self.assertEqual(repo_id, "kernels-community/causal-conv1d")
+                nonlocal temp_dir
+                temp_dir, module = self._load_fake_kernel_package(package_name)
+                created_modules.extend(
+                    [
+                        package_name,
+                        f"{package_name}.causal_conv1d_interface",
+                        f"{package_name}.cpp_functions",
+                    ]
+                )
+                return module
+
+            with patch("transformers.integrations.hub_kernels.get_kernel", fake_get_kernel):
+                module = lazy_load_kernel("causal-conv1d")
+
+            self.assertEqual(module.__name__, package_name)
+            self.assertIs(sys.modules["causal_conv1d"], module)
+
+            interface_module = importlib.import_module("causal_conv1d.causal_conv1d_interface")
+            self.assertTrue(callable(interface_module.causal_conv1d_fn))
+            self.assertTrue(hasattr(interface_module, "causal_conv1d_cuda"))
+            self.assertTrue(callable(interface_module.causal_conv1d_cuda.causal_conv1d_fwd))
+            self.assertTrue(callable(interface_module.causal_conv1d_cuda.causal_conv1d_bwd))
+        finally:
+            _KERNEL_MODULE_MAPPING.pop("causal-conv1d", None)
+            for name in ["causal_conv1d", "causal_conv1d.causal_conv1d_interface", "causal_conv1d.cpp_functions"]:
+                sys.modules.pop(name, None)
+            for name in created_modules:
+                sys.modules.pop(name, None)
+            if original_alias is not None:
+                sys.modules["causal_conv1d"] = original_alias
+            if original_interface is not None:
+                sys.modules["causal_conv1d.causal_conv1d_interface"] = original_interface
+            if original_cpp_functions is not None:
+                sys.modules["causal_conv1d.cpp_functions"] = original_cpp_functions
+            if temp_dir is not None:
+                temp_dir.cleanup()
+
+    def test_lazy_load_kernel_preserves_existing_causal_conv1d_module(self):
+        existing_module = types.ModuleType("causal_conv1d")
+        original_alias = sys.modules.get("causal_conv1d")
+        sentinel_loaded = types.ModuleType("causal_conv1d_testhash_loaded")
+
+        try:
+            sys.modules["causal_conv1d"] = existing_module
+            _KERNEL_MODULE_MAPPING.pop("causal-conv1d", None)
+
+            def fake_get_kernel(repo_id, revision=None, version=None):
+                self.assertEqual(repo_id, "kernels-community/causal-conv1d")
+                return sentinel_loaded
+
+            with patch("transformers.integrations.hub_kernels.get_kernel", fake_get_kernel):
+                module = lazy_load_kernel("causal-conv1d")
+
+            self.assertIs(module, sentinel_loaded)
+            self.assertIs(sys.modules["causal_conv1d"], existing_module)
+        finally:
+            _KERNEL_MODULE_MAPPING.pop("causal-conv1d", None)
+            sys.modules.pop("causal_conv1d", None)
+            if original_alias is not None:
+                sys.modules["causal_conv1d"] = original_alias
 
 
 @require_kernels
